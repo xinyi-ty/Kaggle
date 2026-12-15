@@ -1,0 +1,33 @@
+# 保留已有忽略项
+name_that_llm_v2_open_pool.ipynb
+name_that_llm_baseline.ipynb
+docs/
+
+# 虚拟环境与 Python 缓存
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+
+# 比赛数据、切分数据与外部语料
+data/
+*.csv
+*.parquet
+*.zip
+
+# 模型权重产物与预测输出
+artifacts/
+outputs/
+*.joblib
+*.npz
+*.pt
+*.pth
+*.safetensors
+*.bin
+
+# 日志与系统临时文件
+*.log
+.DS_Store
+Thumbs.db
