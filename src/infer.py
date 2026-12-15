@@ -1,4 +1,4 @@
-"""Name That LLM Step 3 离线推理脚本（零 pickle 依赖，纯 npz+json 加载）。"""
+"""Name That LLM Step 3/4 离线推理脚本（零 pickle 依赖，纯 npz+json 加载）。"""
 
 import argparse
 import json
@@ -10,7 +10,8 @@ from scipy.sparse import csr_matrix, diags, hstack
 from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.preprocessing import normalize
 
-from features_style import extract_style_features
+from features_masked import masked_style_tokens
+from features_style import get_style_extractor
 from metrics import ALL_MODELS
 
 
@@ -84,18 +85,36 @@ def _load_fold_portable(artifact_dir: Path, fold: int, metadata: dict) -> dict:
     word_idf = weights["word_idf"]
     char_idf = weights["char_idf"]
 
-    return {
+    bundle = {
         "word_cv": word_cv,
         "word_idf_diag": diags(word_idf, offsets=0, shape=(len(word_idf), len(word_idf)), format="csr"),
         "word_sublinear": bool(wp["sublinear_tf"]),
         "char_cv": char_cv,
         "char_idf_diag": diags(char_idf, offsets=0, shape=(len(char_idf), len(char_idf)), format="csr"),
         "char_sublinear": bool(cp["sublinear_tf"]),
+        "mask_cv": None,
+        "mask_idf_diag": None,
+        "mask_sublinear": False,
         "style_mean": weights["style_mean"],
         "style_scale": weights["style_scale"],
         "coef": weights["coef"],
         "intercept": weights["intercept"],
     }
+
+    if metadata.get("use_masked", False):
+        mp = metadata["mask_params"]
+        mask_idf = weights["mask_idf"]
+        bundle["mask_cv"] = CountVectorizer(
+            vocabulary=vocab["mask_vocab"],
+            tokenizer=masked_style_tokens,
+            token_pattern=None,
+            ngram_range=tuple(mp["ngram_range"]),
+            lowercase=bool(mp["lowercase"]),
+        )
+        bundle["mask_idf_diag"] = diags(mask_idf, offsets=0, shape=(len(mask_idf), len(mask_idf)), format="csr")
+        bundle["mask_sublinear"] = bool(mp["sublinear_tf"])
+
+    return bundle
 
 
 def run_inference(
@@ -104,7 +123,7 @@ def run_inference(
     output_path: Path,
     batch_size: int = 2000,
 ) -> pd.DataFrame:
-    """加载 5 折离线产物并对测试集做分批概率平均推理。"""
+    """加载 5 折离线产物并对测试集做分批平均推理。"""
     if not test_path.is_file():
         raise FileNotFoundError(f"测试集文件不存在: {test_path}")
 
@@ -113,8 +132,9 @@ def run_inference(
         raise FileNotFoundError(f"缺少元数据文件: {meta_path}")
 
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-    if metadata.get("format") != "portable_npz_json_v1":
-        raise ValueError(f"不支持的产物格式: {metadata.get('format')}")
+    fmt = metadata.get("format")
+    if fmt not in ("portable_npz_json_v1", "portable_npz_json_v2"):
+        raise ValueError(f"不支持的产物格式: {fmt}")
 
     classes = metadata["classes"]
     if classes != list(ALL_MODELS):
@@ -122,6 +142,9 @@ def run_inference(
 
     n_folds = int(metadata["n_folds"])
     branch_weights = metadata["weights"]
+    style_version = metadata.get("style_version", "v1")
+    score_mode = metadata.get("score_mode", "proba")
+    style_fn = get_style_extractor(style_version)
 
     bundles = [_load_fold_portable(artifact_dir, fold, metadata) for fold in range(n_folds)]
 
@@ -135,41 +158,55 @@ def run_inference(
         raise ValueError("测试集 id 存在空值或重复")
 
     n_samples = len(test_df)
-    avg_probs = np.zeros((n_samples, len(classes)), dtype=np.float64)
+    avg_scores = np.zeros((n_samples, len(classes)), dtype=np.float64)
 
     for start in range(0, n_samples, batch_size):
         end = min(start + batch_size, n_samples)
         batch_texts = test_df["text"].iloc[start:end]
-        batch_style_raw = extract_style_features(batch_texts).astype(np.float64)
+        batch_style_raw = style_fn(batch_texts).astype(np.float64)
 
-        batch_prob_sum = np.zeros((end - start, len(classes)), dtype=np.float64)
-        for bundle in bundles:
-            x_word = _transform_tfidf(
-                batch_texts,
-                bundle["word_cv"],
-                bundle["word_idf_diag"],
-                bundle["word_sublinear"],
-            ) * branch_weights["word"]
-            x_char = _transform_tfidf(
-                batch_texts,
-                bundle["char_cv"],
-                bundle["char_idf_diag"],
-                bundle["char_sublinear"],
-            ) * branch_weights["char"]
+        batch_score_sum = np.zeros((end - start, len(classes)), dtype=np.float64)
+        for fold_idx, bundle in enumerate(bundles):
+            blocks = [
+                _transform_tfidf(
+                    batch_texts,
+                    bundle["word_cv"],
+                    bundle["word_idf_diag"],
+                    bundle["word_sublinear"],
+                ) * branch_weights["word"],
+                _transform_tfidf(
+                    batch_texts,
+                    bundle["char_cv"],
+                    bundle["char_idf_diag"],
+                    bundle["char_sublinear"],
+                ) * branch_weights["char"],
+            ]
+            if bundle["mask_cv"] is not None:
+                blocks.append(
+                    _transform_tfidf(
+                        batch_texts,
+                        bundle["mask_cv"],
+                        bundle["mask_idf_diag"],
+                        bundle["mask_sublinear"],
+                    ) * branch_weights["mask"]
+                )
 
             x_style_scaled = (batch_style_raw - bundle["style_mean"]) / bundle["style_scale"]
             x_style = normalize(x_style_scaled, norm="l2", axis=1) * branch_weights["style"]
+            blocks.append(csr_matrix(x_style, dtype=np.float32))
 
-            x_batch = hstack(
-                [x_word, x_char, csr_matrix(x_style, dtype=np.float32)],
-                format="csr",
-            )
-            logits = x_batch @ bundle["coef"].T + bundle["intercept"]
-            batch_prob_sum += _softmax(np.asarray(logits, dtype=np.float64))
+            x_batch = hstack(blocks, format="csr")
+            if x_batch.shape[1] != bundle["coef"].shape[1]:
+                raise ValueError(
+                    f"Fold {fold_idx} 特征维度不匹配: x_batch={x_batch.shape[1]}, coef={bundle['coef'].shape[1]}"
+                )
 
-        avg_probs[start:end] = batch_prob_sum / n_folds
+            raw_logits = np.asarray(x_batch @ bundle["coef"].T + bundle["intercept"], dtype=np.float64)
+            batch_score_sum += _softmax(raw_logits) if score_mode == "proba" else raw_logits
 
-    pred_indices = np.argmax(avg_probs, axis=1)
+        avg_scores[start:end] = batch_score_sum / n_folds
+
+    pred_indices = np.argmax(avg_scores, axis=1)
     pred_models = [classes[idx] for idx in pred_indices]
 
     submission = pd.DataFrame({
@@ -181,14 +218,14 @@ def run_inference(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     submission.to_parquet(output_path, index=False)
 
-    print("[验货 4] 离线推理 4 项强制校验全部通过")
+    print(f"[验货 4] 离线推理 4 项强制校验全部通过 (style={style_version}, score_mode={score_mode})")
     print(f"已生成 {output_path}，共 {len(submission)} 行")
     print(submission.head(3).to_string(index=False))
     return submission
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Name That LLM Step 3 离线推理脚本")
+    parser = argparse.ArgumentParser(description="Name That LLM Step 3/4 离线推理脚本")
     parser.add_argument("--test-path", type=Path, required=True)
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--output-path", type=Path, required=True)
