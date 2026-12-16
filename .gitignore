@@ -5,6 +5,7 @@ docs/
 
 # 虚拟环境与 Python 缓存
 .venv/
+.cache/
 __pycache__/
 *.py[cod]
 *$py.class

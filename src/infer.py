@@ -117,16 +117,12 @@ def _load_fold_portable(artifact_dir: Path, fold: int, metadata: dict) -> dict:
     return bundle
 
 
-def run_inference(
-    test_path: Path,
+def predict_scores(
+    test_df: pd.DataFrame,
     artifact_dir: Path,
-    output_path: Path,
     batch_size: int = 2000,
-) -> pd.DataFrame:
-    """加载 5 折离线产物并对测试集做分批平均推理。"""
-    if not test_path.is_file():
-        raise FileNotFoundError(f"测试集文件不存在: {test_path}")
-
+) -> tuple[np.ndarray, list[str], str]:
+    """加载 5 折离线产物并对测试集分批计算 18 维平均分数矩阵。"""
     meta_path = artifact_dir / "metadata.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"缺少元数据文件: {meta_path}")
@@ -147,15 +143,6 @@ def run_inference(
     style_fn = get_style_extractor(style_version)
 
     bundles = [_load_fold_portable(artifact_dir, fold, metadata) for fold in range(n_folds)]
-
-    test_df = pd.read_csv(test_path, dtype={"id": str, "text": str}, keep_default_na=False)
-    for col in ("id", "text"):
-        if col not in test_df.columns:
-            raise ValueError(f"测试集缺少列 '{col}'")
-    if test_df.empty:
-        raise ValueError("测试集为空")
-    if test_df["id"].eq("").any() or test_df["id"].duplicated().any():
-        raise ValueError("测试集 id 存在空值或重复")
 
     n_samples = len(test_df)
     avg_scores = np.zeros((n_samples, len(classes)), dtype=np.float64)
@@ -206,6 +193,29 @@ def run_inference(
 
         avg_scores[start:end] = batch_score_sum / n_folds
 
+    return avg_scores, classes, f"style={style_version}, score_mode={score_mode}"
+
+
+def run_inference(
+    test_path: Path,
+    artifact_dir: Path,
+    output_path: Path,
+    batch_size: int = 2000,
+) -> pd.DataFrame:
+    """加载 5 折离线产物并对测试集做分批平均推理并生成提交文件。"""
+    if not test_path.is_file():
+        raise FileNotFoundError(f"测试集文件不存在: {test_path}")
+
+    test_df = pd.read_csv(test_path, dtype={"id": str, "text": str}, keep_default_na=False)
+    for col in ("id", "text"):
+        if col not in test_df.columns:
+            raise ValueError(f"测试集缺少列 '{col}'")
+    if test_df.empty:
+        raise ValueError("测试集为空")
+    if test_df["id"].eq("").any() or test_df["id"].duplicated().any():
+        raise ValueError("测试集 id 存在空值或重复")
+
+    avg_scores, classes, info = predict_scores(test_df, artifact_dir, batch_size=batch_size)
     pred_indices = np.argmax(avg_scores, axis=1)
     pred_models = [classes[idx] for idx in pred_indices]
 
@@ -218,7 +228,7 @@ def run_inference(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     submission.to_parquet(output_path, index=False)
 
-    print(f"[验货 4] 离线推理 4 项强制校验全部通过 (style={style_version}, score_mode={score_mode})")
+    print(f"[验货 4] 离线推理 4 项强制校验全部通过 ({info})")
     print(f"已生成 {output_path}，共 {len(submission)} 行")
     print(submission.head(3).to_string(index=False))
     return submission
