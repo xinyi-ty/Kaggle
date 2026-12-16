@@ -1,6 +1,7 @@
-"""Name That LLM 双模型离线融合推理脚本（tfidf_v2 + deberta-v3-base）。"""
+"""Name That LLM Step 6 多模型融合离线推理脚本（支持纯 npz Stacking 与 Blending）。"""
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,7 @@ import pandas as pd
 
 from infer import _validate_submission, predict_scores
 from infer_encoder import predict_logits
+from infer_external import predict_ext_and_zero_scores
 from metrics import ALL_MODELS
 
 
@@ -18,20 +20,31 @@ def _row_zscore(scores: np.ndarray) -> np.ndarray:
     return (scores - mean) / std
 
 
+def _softmax(logits: np.ndarray) -> np.ndarray:
+    """按行稳定 Softmax。"""
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    exps = np.exp(shifted)
+    return exps / exps.sum(axis=1, keepdims=True)
+
+
 def run_blend_inference(
     test_path: Path,
-    tfidf_dir: Path,
+    artifacts_root: Path,
     encoder_dir: Path,
+    config_path: Path,
     output_path: Path,
-    w_encoder: float = 0.4,
     tfidf_batch_size: int = 2000,
     encoder_batch_size: int = 16,
 ) -> pd.DataFrame:
-    """离线加载双模型产物，行标准化加权融合并生成 submission.parquet。"""
+    """依据 blend_config.json 离线加载多模型产物并生成 submission.parquet。"""
     if not test_path.is_file():
         raise FileNotFoundError(f"测试集文件不存在: {test_path}")
-    if not 0.0 <= w_encoder <= 1.0:
-        raise ValueError(f"w_encoder 必须在 [0, 1] 之间: {w_encoder}")
+    if not config_path.is_file():
+        raise FileNotFoundError(f"缺少融合配置文件: {config_path}")
+
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    if cfg["classes"] != list(ALL_MODELS):
+        raise ValueError("blend_config.json 中的 classes 与 ALL_MODELS 不一致")
 
     test_df = pd.read_csv(test_path, dtype={"id": str, "text": str}, keep_default_na=False)
     for col in ("id", "text"):
@@ -42,50 +55,97 @@ def run_blend_inference(
     if test_df["id"].eq("").any() or test_df["id"].duplicated().any():
         raise ValueError("测试集 id 存在空值或重复")
 
-    tfidf_scores, tfidf_classes, tfidf_info = predict_scores(
-        test_df, tfidf_dir, batch_size=tfidf_batch_size
-    )
-    enc_logits, enc_classes, enc_info = predict_logits(
-        test_df, encoder_dir, batch_size=encoder_batch_size
-    )
+    model_names: list[str] = cfg["models"]
+    ext_cache: dict[str, np.ndarray] = {}
+    if "tfidf_v2_ext" in model_names or "ext_zero" in model_names:
+        pool_dir = artifacts_root / "external_pool_v1"
+        ext_dir = artifacts_root / "tfidf_v2_ext"
+        ext_scores, zero_scores, ext_classes, ext_info = predict_ext_and_zero_scores(
+            test_df, pool_dir, ext_dir, batch_size=tfidf_batch_size
+        )
+        if ext_classes != list(ALL_MODELS):
+            raise ValueError("外部模型类别顺序与 ALL_MODELS 不一致")
+        ext_cache["tfidf_v2_ext"] = ext_scores
+        ext_cache["ext_zero"] = zero_scores
+        print(f"  [ExtPool] {ext_info}")
 
-    if tfidf_classes != list(ALL_MODELS) or enc_classes != list(ALL_MODELS):
-        raise ValueError("双模型类别顺序与 ALL_MODELS 不一致")
+    z_mats: list[np.ndarray] = []
+    for m_name in model_names:
+        if m_name in ext_cache:
+            scores = ext_cache[m_name]
+        elif m_name == "deberta":
+            scores, classes, info = predict_logits(
+                test_df, encoder_dir, batch_size=encoder_batch_size
+            )
+            if classes != list(ALL_MODELS):
+                raise ValueError(f"模型 {m_name} 类别顺序与 ALL_MODELS 不一致")
+            print(f"  [Encoder] {m_name}: {info}")
+        else:
+            model_dir = artifacts_root / m_name
+            if not model_dir.is_dir():
+                raise FileNotFoundError(f"缺少传统模型产物目录: {model_dir}")
+            scores, classes, info = predict_scores(
+                test_df, model_dir, batch_size=tfidf_batch_size
+            )
+            if classes != list(ALL_MODELS):
+                raise ValueError(f"模型 {m_name} 类别顺序与 ALL_MODELS 不一致")
+            print(f"  [Linear ] {m_name}: {info}")
 
-    blended = (1.0 - w_encoder) * _row_zscore(tfidf_scores) + w_encoder * _row_zscore(enc_logits)
-    pred_models = [ALL_MODELS[idx] for idx in np.argmax(blended, axis=1)]
+        z_mats.append(_row_zscore(scores))
 
+    params = cfg["params"]
+    meta_file = cfg.get("meta_weights_file")
+    if meta_file is not None:
+        meta_path = config_path.parent / meta_file
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"缺少 Stacking 元模型权重: {meta_path}")
+        meta = np.load(meta_path)
+        coefs = meta["coefs"]
+        intercepts = meta["intercepts"]
+        x_meta = np.hstack(z_mats)
+        if x_meta.shape[1] != coefs.shape[2]:
+            raise ValueError(f"Stacking 特征维度不匹配: x={x_meta.shape[1]}, coef={coefs.shape[2]}")
+
+        mode = params["mode"]
+        score_sum = np.zeros((len(test_df), len(ALL_MODELS)), dtype=np.float64)
+        for f in range(coefs.shape[0]):
+            logits = x_meta @ coefs[f].T + intercepts[f]
+            score_sum += _softmax(logits) if mode == "stacking_lr" else logits
+        final_scores = score_sum / coefs.shape[0]
+    else:
+        weights = params["weights"]
+        final_scores = sum(w * zm for w, zm in zip(weights, z_mats))
+
+    pred_models = [ALL_MODELS[idx] for idx in np.argmax(final_scores, axis=1)]
     submission = pd.DataFrame({"id": test_df["id"], "model": pred_models})
     _validate_submission(submission, test_df)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     submission.to_parquet(output_path, index=False)
 
-    print(f"[验货 4] 双模型融合离线推理 4 项强制校验全部通过 (w_encoder={w_encoder})")
-    print(f"  TF-IDF:  {tfidf_info}")
-    print(f"  Encoder: {enc_info}")
+    print(f"[验货 4] Step 6 融合离线推理 4 项强制校验全部通过 (winner={cfg['winner_name']})")
     print(f"已生成 {output_path}，共 {len(submission)} 行")
     print(submission.head(3).to_string(index=False))
     return submission
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Name That LLM 双模型融合离线推理脚本")
+    parser = argparse.ArgumentParser(description="Name That LLM Step 6 离线融合推理脚本")
     parser.add_argument("--test-path", type=Path, required=True)
-    parser.add_argument("--tfidf-dir", type=Path, required=True)
+    parser.add_argument("--artifacts-root", type=Path, default=Path("artifacts"))
     parser.add_argument("--encoder-dir", type=Path, required=True)
+    parser.add_argument("--config-path", type=Path, required=True)
     parser.add_argument("--output-path", type=Path, required=True)
-    parser.add_argument("--w-encoder", type=float, default=0.4)
     parser.add_argument("--tfidf-batch-size", type=int, default=2000)
     parser.add_argument("--encoder-batch-size", type=int, default=16)
     args = parser.parse_args()
 
     run_blend_inference(
         test_path=args.test_path,
-        tfidf_dir=args.tfidf_dir,
+        artifacts_root=args.artifacts_root,
         encoder_dir=args.encoder_dir,
+        config_path=args.config_path,
         output_path=args.output_path,
-        w_encoder=args.w_encoder,
         tfidf_batch_size=args.tfidf_batch_size,
         encoder_batch_size=args.encoder_batch_size,
     )
