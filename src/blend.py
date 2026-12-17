@@ -238,6 +238,7 @@ def main() -> None:
     parser.add_argument("--oof-logreg", type=Path, default=Path("outputs/oof_logreg_v2.csv"))
     parser.add_argument("--oof-tfidf-ext", type=Path, default=None)
     parser.add_argument("--oof-ext-zero", type=Path, default=None)
+    parser.add_argument("--oof-ext-svc-zero", type=Path, default=None)
     parser.add_argument("--out-oof", type=Path, default=Path("outputs/oof_final_blend.csv"))
     parser.add_argument("--out-config", type=Path, default=Path("artifacts/blend_config.json"))
     args = parser.parse_args()
@@ -260,6 +261,8 @@ def main() -> None:
         models["tfidf_v2_ext"] = _load_oof_matrix(args.oof_tfidf_ext, ref_df)
     if args.oof_ext_zero is not None:
         models["ext_zero"] = _load_oof_matrix(args.oof_ext_zero, ref_df)
+    if args.oof_ext_svc_zero is not None:
+        models["ext_svc_zero"] = _load_oof_matrix(args.oof_ext_svc_zero, ref_df)
 
     print("=" * 100)
     print("Step 6 单模与严格 5 折折内融合对比")
@@ -331,6 +334,8 @@ def main() -> None:
         ext_keys = ["tfidf_v2_ext", "deberta", "ridge_v2", "logreg_v2"]
         if "ext_zero" in models:
             ext_keys.append("ext_zero")
+        if "ext_svc_zero" in models:
+            ext_keys.append("ext_svc_zero")
         stack_sets.append((f"{len(ext_keys)}m_ext", ext_keys))
 
     for keys_label, keys in stack_sets:

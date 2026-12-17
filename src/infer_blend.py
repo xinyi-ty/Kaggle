@@ -9,7 +9,7 @@ import pandas as pd
 
 from infer import _validate_submission, predict_scores
 from infer_encoder import predict_logits
-from infer_external import predict_ext_and_zero_scores
+from infer_external import predict_ext_all_scores
 from metrics import ALL_MODELS
 
 
@@ -57,16 +57,20 @@ def run_blend_inference(
 
     model_names: list[str] = cfg["models"]
     ext_cache: dict[str, np.ndarray] = {}
-    if "tfidf_v2_ext" in model_names or "ext_zero" in model_names:
-        pool_dir = artifacts_root / "external_pool_v1"
-        ext_dir = artifacts_root / "tfidf_v2_ext"
-        ext_scores, zero_scores, ext_classes, ext_info = predict_ext_and_zero_scores(
+    if any(k in model_names for k in ("tfidf_v2_ext", "tfidf_v3_ext", "ext_zero", "ext_svc_zero")):
+        use_v3 = (artifacts_root / "external_pool_v2").is_dir() and (artifacts_root / "tfidf_v3_ext").is_dir()
+        pool_dir = artifacts_root / ("external_pool_v2" if use_v3 else "external_pool_v1")
+        ext_dir = artifacts_root / ("tfidf_v3_ext" if use_v3 else "tfidf_v2_ext")
+        ext_scores, sgd_zero_scores, svc_zero_scores, ext_classes, ext_info = predict_ext_all_scores(
             test_df, pool_dir, ext_dir, batch_size=tfidf_batch_size
         )
         if ext_classes != list(ALL_MODELS):
             raise ValueError("外部模型类别顺序与 ALL_MODELS 不一致")
         ext_cache["tfidf_v2_ext"] = ext_scores
-        ext_cache["ext_zero"] = zero_scores
+        ext_cache["tfidf_v3_ext"] = ext_scores
+        ext_cache["ext_zero"] = sgd_zero_scores
+        if svc_zero_scores is not None:
+            ext_cache["ext_svc_zero"] = svc_zero_scores
         print(f"  [ExtPool] {ext_info}")
 
     z_mats: list[np.ndarray] = []
