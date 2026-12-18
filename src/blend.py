@@ -239,6 +239,7 @@ def main() -> None:
     parser.add_argument("--oof-tfidf-ext", type=Path, default=None)
     parser.add_argument("--oof-ext-zero", type=Path, default=None)
     parser.add_argument("--oof-ext-svc-zero", type=Path, default=None)
+    parser.add_argument("--oof-modernbert", type=Path, default=None)
     parser.add_argument("--out-oof", type=Path, default=Path("outputs/oof_final_blend.csv"))
     parser.add_argument("--out-config", type=Path, default=Path("artifacts/blend_config.json"))
     args = parser.parse_args()
@@ -263,6 +264,8 @@ def main() -> None:
         models["ext_zero"] = _load_oof_matrix(args.oof_ext_zero, ref_df)
     if args.oof_ext_svc_zero is not None:
         models["ext_svc_zero"] = _load_oof_matrix(args.oof_ext_svc_zero, ref_df)
+    if args.oof_modernbert is not None:
+        models["modernbert"] = _load_oof_matrix(args.oof_modernbert, ref_df)
 
     print("=" * 100)
     print("Step 6 单模与严格 5 折折内融合对比")
@@ -337,6 +340,12 @@ def main() -> None:
         if "ext_svc_zero" in models:
             ext_keys.append("ext_svc_zero")
         stack_sets.append((f"{len(ext_keys)}m_ext", ext_keys))
+        if "modernbert" in models:
+            stack_sets.append((f"{len(ext_keys) + 1}m_ext_mb", [*ext_keys, "modernbert"]))
+            stack_sets.append(("3m_core", ["modernbert", "tfidf_v2_ext", "deberta"]))
+            stack_sets.append(("2m_mb_ext", ["modernbert", "tfidf_v2_ext"]))
+    elif "modernbert" in models:
+        stack_sets.append(("5m_mb", ["tfidf_v2", "deberta", "ridge_v2", "logreg_v2", "modernbert"]))
 
     for keys_label, keys in stack_sets:
         for alpha in (5.0, 20.0, 50.0, 100.0):

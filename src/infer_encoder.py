@@ -18,7 +18,7 @@ from transformers import AutoTokenizer
 
 from dataset import DynamicPaddingCollator, TextClassificationDataset
 from metrics import ALL_MODELS
-from model_encoder import EncoderClassifier
+from model_encoder import EncoderClassifier, resolve_attn_impl
 
 
 def _validate_submission(submission: pd.DataFrame, test_df: pd.DataFrame) -> None:
@@ -73,13 +73,22 @@ def predict_logits(
         raise ValueError("metadata.json 中的 classes 与 ALL_MODELS 不一致")
 
     max_length = int(metadata["max_length"])
+    model_type = metadata.get("model_type", "")
+    use_fast = (
+        bool(metadata["use_fast"])
+        if "use_fast" in metadata
+        else ("deberta" not in model_type.lower())
+    )
+    newline_token = metadata.get("newline_token")
+    attn_impl = resolve_attn_impl(model_type, metadata.get("attn_impl"))
+
     target_folds = folds if folds is not None else list(range(int(metadata["n_folds"])))
     weight_paths = [artifact_dir / f"fold_{f}.safetensors" for f in target_folds]
     for wp in weight_paths:
         if not wp.is_file():
             raise FileNotFoundError(f"缺少折权重文件: {wp}")
 
-    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True, use_fast=False)
+    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True, use_fast=use_fast)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -87,7 +96,9 @@ def predict_logits(
     sorted_indices = sorted(range(len(orig_texts)), key=lambda idx: len(orig_texts[idx]))
     sorted_texts = [orig_texts[idx] for idx in sorted_indices]
 
-    ds = TextClassificationDataset(sorted_texts, tokenizer, max_length=max_length)
+    ds = TextClassificationDataset(
+        sorted_texts, tokenizer, max_length=max_length, newline_token=newline_token
+    )
     loader = DataLoader(
         ds,
         batch_size=batch_size,
@@ -96,11 +107,13 @@ def predict_logits(
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    infer_dtype = _select_infer_dtype(device, metadata.get("model_type", ""))
+    infer_dtype = _select_infer_dtype(device, model_type)
 
     logit_sum_sorted = np.zeros((len(sorted_texts), len(classes)), dtype=np.float64)
     for wp in weight_paths:
-        model = EncoderClassifier(num_classes=len(classes), config_dir=config_dir)
+        model = EncoderClassifier(
+            num_classes=len(classes), config_dir=config_dir, attn_implementation=attn_impl
+        )
         state = load_file(str(wp), device="cpu")
         model.load_state_dict(state, strict=True)
         model.to(device)

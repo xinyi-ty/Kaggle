@@ -35,6 +35,7 @@ def run_blend_inference(
     output_path: Path,
     tfidf_batch_size: int = 2000,
     encoder_batch_size: int = 16,
+    modernbert_dir: Path | None = None,
 ) -> pd.DataFrame:
     """依据 blend_config.json 离线加载多模型产物并生成 submission.parquet。"""
     if not test_path.is_file():
@@ -77,9 +78,14 @@ def run_blend_inference(
     for m_name in model_names:
         if m_name in ext_cache:
             scores = ext_cache[m_name]
-        elif m_name == "deberta":
+        elif m_name in ("deberta", "modernbert"):
+            target_dir = (
+                encoder_dir
+                if m_name == "deberta"
+                else (modernbert_dir or (artifacts_root / "encoder_modernbert_large"))
+            )
             scores, classes, info = predict_logits(
-                test_df, encoder_dir, batch_size=encoder_batch_size
+                test_df, target_dir, batch_size=encoder_batch_size
             )
             if classes != list(ALL_MODELS):
                 raise ValueError(f"模型 {m_name} 类别顺序与 ALL_MODELS 不一致")
@@ -138,6 +144,7 @@ def main() -> None:
     parser.add_argument("--test-path", type=Path, required=True)
     parser.add_argument("--artifacts-root", type=Path, default=Path("artifacts"))
     parser.add_argument("--encoder-dir", type=Path, required=True)
+    parser.add_argument("--modernbert-dir", type=Path, default=None)
     parser.add_argument("--config-path", type=Path, required=True)
     parser.add_argument("--output-path", type=Path, required=True)
     parser.add_argument("--tfidf-batch-size", type=int, default=2000)
@@ -152,6 +159,7 @@ def main() -> None:
         output_path=args.output_path,
         tfidf_batch_size=args.tfidf_batch_size,
         encoder_batch_size=args.encoder_batch_size,
+        modernbert_dir=args.modernbert_dir,
     )
 
 

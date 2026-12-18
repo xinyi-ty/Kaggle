@@ -1,15 +1,25 @@
-"""Name That LLM Step 5 数据集与 Head+Tail 动态填充模块（保留文本原貌）。"""
+"""Name That LLM Step 5/8 数据集与 Head+Tail 动态填充模块（保留文本原貌）。"""
 
+import math
+import random
 from typing import Sequence
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 
-def encode_head_tail(text: str, tokenizer, max_length: int) -> list[int]:
+def encode_head_tail(
+    text: str,
+    tokenizer,
+    max_length: int,
+    newline_token: str | None = None,
+) -> list[int]:
     """保留大小写与标点；超长文本采用 Head+Tail 拼接以保住开头与结尾风格。"""
     if max_length < 8:
         raise ValueError(f"max_length 过小: {max_length}")
+
+    if newline_token is not None:
+        text = text.replace("\n", newline_token)
 
     cls_id = tokenizer.cls_token_id if tokenizer.cls_token_id is not None else tokenizer.bos_token_id
     sep_id = tokenizer.sep_token_id if tokenizer.sep_token_id is not None else tokenizer.eos_token_id
@@ -28,7 +38,7 @@ def encode_head_tail(text: str, tokenizer, max_length: int) -> list[int]:
 
 
 class TextClassificationDataset(Dataset):
-    """预编码文本分类数据集。"""
+    """文本分类数据集（支持预编码与按需惰性编码）。"""
 
     def __init__(
         self,
@@ -36,20 +46,86 @@ class TextClassificationDataset(Dataset):
         tokenizer,
         max_length: int = 512,
         labels: Sequence[int] | None = None,
+        newline_token: str | None = None,
+        lazy: bool = False,
     ) -> None:
         if labels is not None and len(texts) != len(labels):
             raise ValueError(f"texts 与 labels 长度不一致: {len(texts)} vs {len(labels)}")
-        self.encodings = [encode_head_tail(t, tokenizer, max_length) for t in texts]
         self.labels = list(labels) if labels is not None else None
+        self.lazy = lazy
+        if lazy:
+            self.texts = list(texts)
+            self.tokenizer = tokenizer
+            self.max_length = int(max_length)
+            self.newline_token = newline_token
+            self.encodings = None
+        else:
+            self.texts = None
+            self.encodings = [
+                encode_head_tail(t, tokenizer, max_length, newline_token=newline_token)
+                for t in texts
+            ]
 
     def __len__(self) -> int:
-        return len(self.encodings)
+        return len(self.texts) if self.lazy else len(self.encodings)
 
     def __getitem__(self, idx: int) -> dict:
-        item = {"input_ids": self.encodings[idx]}
+        input_ids = (
+            encode_head_tail(
+                self.texts[idx],
+                self.tokenizer,
+                self.max_length,
+                newline_token=self.newline_token,
+            )
+            if self.lazy
+            else self.encodings[idx]
+        )
+        item = {"input_ids": input_ids}
         if self.labels is not None:
             item["label"] = self.labels[idx]
         return item
+
+
+class LengthBucketBatchSampler(Sampler[list[int]]):
+    """先在兆批内按字符长度分桶排序，再随机打乱 batch 顺序以加速长序列训练。"""
+
+    def __init__(
+        self,
+        lengths: Sequence[int],
+        batch_size: int,
+        seed: int = 42,
+        bucket_mult: int = 50,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size 必须 >= 1: {batch_size}")
+        self.lengths = list(lengths)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.bucket_mult = int(bucket_mult)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """设置当前 epoch 以生成可复现的 batch 乱序。"""
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        indices = list(range(len(self.lengths)))
+        rng.shuffle(indices)
+
+        mega_size = self.batch_size * self.bucket_mult
+        batches: list[list[int]] = []
+        for start in range(0, len(indices), mega_size):
+            mega = indices[start : start + mega_size]
+            mega.sort(key=self.lengths.__getitem__, reverse=True)
+            for b_start in range(0, len(mega), self.batch_size):
+                batches.append(mega[b_start : b_start + self.batch_size])
+
+        rng.shuffle(batches)
+        return iter(batches)
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.lengths) / self.batch_size)
 
 
 class DynamicPaddingCollator:

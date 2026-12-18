@@ -1,10 +1,19 @@
-"""Name That LLM Step 5 Encoder-only 分类模型（Mean Pooling + Multi-Sample Dropout）。"""
+"""Name That LLM Step 5/8 Encoder-only 分类模型（Mean Pooling + Multi-Sample Dropout）。"""
 
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 from transformers import AutoConfig, AutoModel
+
+
+def resolve_attn_impl(model_type: str, requested: str | None) -> str | None:
+    """按模型架构安全解析注意力实现，防止 DeBERTa-v2 误开 sdpa 报错。"""
+    if requested is None or requested in ("none", "default", ""):
+        return None
+    if requested == "auto":
+        return "sdpa" if model_type.lower() == "modernbert" else None
+    return requested
 
 
 class EncoderClassifier(nn.Module):
@@ -17,16 +26,26 @@ class EncoderClassifier(nn.Module):
         config_dir: Path | None = None,
         dropout_p: float = 0.1,
         num_dropout_samples: int = 5,
+        attn_implementation: str | None = None,
+        vocab_size: int | None = None,
     ) -> None:
         super().__init__()
         if model_name_or_path is not None:
             self.config = AutoConfig.from_pretrained(str(model_name_or_path))
-            self.backbone = AutoModel.from_pretrained(str(model_name_or_path), config=self.config)
+            kwargs = {"config": self.config}
+            if attn_implementation is not None:
+                kwargs["attn_implementation"] = attn_implementation
+            self.backbone = AutoModel.from_pretrained(str(model_name_or_path), **kwargs)
         elif config_dir is not None:
             self.config = AutoConfig.from_pretrained(str(config_dir), local_files_only=True)
+            if attn_implementation is not None:
+                self.config._attn_implementation = attn_implementation
             self.backbone = AutoModel.from_config(self.config)
         else:
             raise ValueError("必须提供 model_name_or_path 或 config_dir")
+
+        if vocab_size is not None and int(self.config.vocab_size) != int(vocab_size):
+            self.backbone.resize_token_embeddings(int(vocab_size))
 
         if hasattr(self.backbone, "set_use_kernels"):
             self.backbone.set_use_kernels(False)
