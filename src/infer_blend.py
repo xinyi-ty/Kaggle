@@ -10,7 +10,9 @@ import pandas as pd
 from infer import _validate_submission, predict_scores
 from infer_encoder import predict_logits
 from infer_external import predict_ext_all_scores
+from infer_llm_lora import predict_llm_logits
 from metrics import ALL_MODELS
+from postprocess_cluster import postprocess_predictions
 
 
 def _row_zscore(scores: np.ndarray) -> np.ndarray:
@@ -36,6 +38,10 @@ def run_blend_inference(
     tfidf_batch_size: int = 2000,
     encoder_batch_size: int = 16,
     modernbert_dir: Path | None = None,
+    postprocess_config_path: Path | None = None,
+    llm_base_dir: Path | None = None,
+    llm_adapter_dir: Path | None = None,
+    llm_batch_size: int = 8,
 ) -> pd.DataFrame:
     """依据 blend_config.json 离线加载多模型产物并生成 submission.parquet。"""
     if not test_path.is_file():
@@ -90,6 +96,16 @@ def run_blend_inference(
             if classes != list(ALL_MODELS):
                 raise ValueError(f"模型 {m_name} 类别顺序与 ALL_MODELS 不一致")
             print(f"  [Encoder] {m_name}: {info}")
+        elif m_name == "llm":
+            if llm_base_dir is None:
+                raise ValueError("blend_config.json 包含 llm，但未提供 --llm-base-dir")
+            target_adapter_dir = llm_adapter_dir or (artifacts_root / "llm_qwen25_7b")
+            scores, classes, info = predict_llm_logits(
+                test_df, llm_base_dir, target_adapter_dir, batch_size=llm_batch_size
+            )
+            if classes != list(ALL_MODELS):
+                raise ValueError(f"模型 {m_name} 类别顺序与 ALL_MODELS 不一致")
+            print(f"  [LLM    ] {m_name}: {info}")
         else:
             model_dir = artifacts_root / m_name
             if not model_dir.is_dir():
@@ -126,6 +142,18 @@ def run_blend_inference(
         weights = params["weights"]
         final_scores = sum(w * zm for w, zm in zip(weights, z_mats))
 
+    if postprocess_config_path is not None:
+        if not postprocess_config_path.is_file():
+            raise FileNotFoundError(f"缺少后处理配置文件: {postprocess_config_path}")
+        pp_cfg = json.loads(postprocess_config_path.read_text(encoding="utf-8"))
+        final_scores, pp_stats = postprocess_predictions(
+            test_df["text"].tolist(), final_scores, pp_cfg
+        )
+        print(
+            f"  [PostProc] clusters={pp_stats['n_clusters_applied']}, "
+            f"samples={pp_stats['n_samples_applied']}, coverage={pp_stats['coverage']:.1%}"
+        )
+
     pred_models = [ALL_MODELS[idx] for idx in np.argmax(final_scores, axis=1)]
     submission = pd.DataFrame({"id": test_df["id"], "model": pred_models})
     _validate_submission(submission, test_df)
@@ -145,10 +173,14 @@ def main() -> None:
     parser.add_argument("--artifacts-root", type=Path, default=Path("artifacts"))
     parser.add_argument("--encoder-dir", type=Path, required=True)
     parser.add_argument("--modernbert-dir", type=Path, default=None)
+    parser.add_argument("--llm-base-dir", type=Path, default=None)
+    parser.add_argument("--llm-adapter-dir", type=Path, default=None)
+    parser.add_argument("--postprocess-config", type=Path, default=None)
     parser.add_argument("--config-path", type=Path, required=True)
     parser.add_argument("--output-path", type=Path, required=True)
     parser.add_argument("--tfidf-batch-size", type=int, default=2000)
     parser.add_argument("--encoder-batch-size", type=int, default=16)
+    parser.add_argument("--llm-batch-size", type=int, default=8)
     args = parser.parse_args()
 
     run_blend_inference(
@@ -160,6 +192,10 @@ def main() -> None:
         tfidf_batch_size=args.tfidf_batch_size,
         encoder_batch_size=args.encoder_batch_size,
         modernbert_dir=args.modernbert_dir,
+        postprocess_config_path=args.postprocess_config,
+        llm_base_dir=args.llm_base_dir,
+        llm_adapter_dir=args.llm_adapter_dir,
+        llm_batch_size=args.llm_batch_size,
     )
 
 

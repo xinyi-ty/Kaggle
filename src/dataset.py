@@ -23,18 +23,20 @@ def encode_head_tail(
 
     cls_id = tokenizer.cls_token_id if tokenizer.cls_token_id is not None else tokenizer.bos_token_id
     sep_id = tokenizer.sep_token_id if tokenizer.sep_token_id is not None else tokenizer.eos_token_id
-    if cls_id is None or sep_id is None:
-        raise ValueError("tokenizer 缺少 cls/bos 或 sep/eos 特殊标记 ID")
+    if cls_id is None and sep_id is None:
+        raise ValueError("tokenizer 缺少 cls/bos 与 sep/eos 特殊标记 ID")
 
     token_ids = tokenizer.encode(text, add_special_tokens=False)
-    budget = max_length - 2
+    prefix = [int(cls_id)] if cls_id is not None else []
+    suffix = [int(sep_id)] if sep_id is not None else []
+    budget = max_length - len(prefix) - len(suffix)
 
     if len(token_ids) > budget:
         head_len = budget // 2
         tail_len = budget - head_len
         token_ids = token_ids[:head_len] + token_ids[-tail_len:]
 
-    return [int(cls_id), *token_ids, int(sep_id)]
+    return [*prefix, *token_ids, *suffix]
 
 
 class TextClassificationDataset(Dataset):
